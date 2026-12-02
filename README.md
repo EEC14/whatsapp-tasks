@@ -134,27 +134,13 @@ Access tokens expire. If syncing starts failing with 401, run `ticktick-auth` ag
 
 Approving does not send the draft to anyone. Copy it yourself.
 
-### Run in the background on macOS
+### Run in the background
 
-Run this from the project folder, with your virtual environment active. It processes messages every 15 minutes and keeps the bot running. Keep the project outside Desktop, Documents and Downloads, where macOS blocks background jobs.
+Schedule `python3 main.py run` with cron, for example every 15 minutes, and keep `python3 main.py bot` running with systemd, launchd or tmux. Run both from the project folder. On macOS, keep the project outside Desktop, Documents and Downloads, where background jobs are blocked.
 
-```bash
-mkdir -p ~/Library/LaunchAgents
-for job in ingest bot; do
-  sed -e "s|__PYTHON__|$(which python3)|" -e "s|__DIR__|$PWD|" -e "s|__HOME__|$HOME|" \
-    launchd/com.whatsapp-tasks.$job.plist > ~/Library/LaunchAgents/com.whatsapp-tasks.$job.plist
-  launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.whatsapp-tasks.$job.plist
-done
 ```
-
-Logs: `~/Library/Logs/whatsapp-tasks.log` and `whatsapp-tasks-bot.log`. To stop:
-
-```bash
-launchctl bootout gui/$(id -u)/com.whatsapp-tasks.ingest
-launchctl bootout gui/$(id -u)/com.whatsapp-tasks.bot
+*/15 * * * * cd /path/to/whatsapp-tasks && .venv/bin/python main.py run
 ```
-
-On other systems, run `main.py run` from cron and `main.py bot` under systemd or tmux. Beeper Desktop must be on the same machine.
 
 ## Settings
 
@@ -196,7 +182,6 @@ whatsapp_tasks/
   bot.py              Telegram commands
   ticktick.py         TickTick API client
   ticktick_auth.py    TickTick sign-in
-launchd/              macOS background jobs
 tests/
 ```
 
