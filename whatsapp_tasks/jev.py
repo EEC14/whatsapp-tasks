@@ -1,6 +1,5 @@
 """Decides with Jev (TypeSafe AI) whether a WhatsApp message should become a task.
 
-Enable in .env:  TYPESAFE_API_KEY=...  EXTRACTOR_ADAPTER=jev:extractor
 Docs: https://docs.typesafe.ai/api
 
 Jev returns probabilities, not text, so the task title is the cleaned message itself.
@@ -9,12 +8,9 @@ Any API problem raises; the pipeline then keeps the message for the next run.
 import html
 import logging
 import math
-import os
 import re
 
 import requests
-
-from extractor import TaskCandidate
 
 log = logging.getLogger("jev")
 
@@ -95,8 +91,8 @@ def task_probability(answers):
                values["clear_request"], 1 - values["mass_message"])
 
 
-class JevExtractor:
-    def __init__(self, api_key, model="jev-latest", threshold=0.5, session=None, timeout=15):
+class JevFilter:
+    def __init__(self, api_key, model, threshold, session=None, timeout=15):
         if not math.isfinite(threshold) or not 0 <= threshold <= 1:
             raise ValueError("JEV_TASK_THRESHOLD must be a number in [0, 1]")
         self.api_key = api_key
@@ -126,24 +122,17 @@ class JevExtractor:
         resp.raise_for_status()
         return task_probability(resp.json()["answers"])
 
-    def __call__(self, msg):
+    def task_from(self, msg):
+        """(title, details) when the message is a task, otherwise None."""
         text = clean_text(msg.text)
         if not text:
-            return []
+            return None
         probability = self.probability(msg, text)
         log.info("message %s: task probability %.2f", msg.id, probability)
         if probability < self.threshold:
-            return []
+            return None
         details = text
         earlier = context_lines(msg)
         if earlier:
             details += "\n\nEarlier in this chat (background only):\n" + "\n".join(f"{s}: {t}" for s, t in earlier)
-        return [TaskCandidate(title=task_title(text), details=details)]
-
-
-def extractor():
-    return JevExtractor(
-        os.getenv("TYPESAFE_API_KEY", ""),
-        model=os.getenv("JEV_MODEL", "jev-latest"),
-        threshold=float(os.getenv("JEV_TASK_THRESHOLD", "0.5")),
-    )
+        return task_title(text), details

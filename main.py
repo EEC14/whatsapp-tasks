@@ -1,86 +1,65 @@
 import argparse
 import json
 import logging
-import time
 
-from bot import CommandHandler
-from beeper import BeeperClient
-from config import load_env, load_settings
-from pipeline import Pipeline
-from store import Store
-from telegram import TelegramClient
-from ticktick import TickTickClient
-from verifier import load_object, load_verifier
-from worker import NoWorker
-
-
-def build(settings):
-    store = Store(settings.db_path)
-    telegram = TelegramClient(settings.telegram_token, settings.telegram_chat_id)
-    ticktick = TickTickClient(settings.ticktick_token, settings.ticktick_project_id)
-    pipeline = Pipeline(
-        store=store,
-        beeper=BeeperClient(settings.beeper_base_url, settings.beeper_token, settings.beeper_messages_path),
-        verifier=load_verifier(settings.verifier_adapter),
-        worker=load_object(settings.worker_adapter, NoWorker),
-        ticktick=ticktick,
-        telegram=telegram,
-        threshold=settings.agent_threshold,
-        extractor=load_object(settings.extractor_adapter, lambda: None),
-    )
-    handler = CommandHandler(store, ticktick, settings.telegram_chat_id)
-    return store, pipeline, telegram, handler
-
-
-def run_bot(telegram, handler):
-    saved_offset = handler.store.get_metadata("telegram_update_offset")
-    offset = int(saved_offset) if saved_offset is not None else None
-    while True:
-        try:
-            updates = telegram.get_updates(offset)
-        except Exception as exc:
-            logging.warning("getUpdates failed: %s", exc)
-            time.sleep(5)
-            continue
-        for update in updates:
-            next_offset = update["update_id"] + 1
-            try:
-                msg = update.get("message") or {}
-                text = msg.get("text")
-                if text:
-                    reply = handler.handle(msg.get("chat", {}).get("id"), text)
-                    if reply:
-                        try:
-                            telegram.send(reply)
-                        except Exception as exc:
-                            logging.warning("Telegram reply failed: %s", exc)
-                # Persist even non-text updates, otherwise getUpdates will replay them forever.
-                handler.store.set_metadata("telegram_update_offset", str(next_offset))
-                offset = next_offset
-            except Exception:
-                logging.exception("Failed to process Telegram update %s; will retry", update.get("update_id"))
-                break
+from whatsapp_tasks import ticktick_auth
+from whatsapp_tasks.beeper import BeeperClient
+from whatsapp_tasks.bot import CommandHandler, run_bot
+from whatsapp_tasks.claude import ClaudeDrafter
+from whatsapp_tasks.config import load_settings
+from whatsapp_tasks.jev import JevFilter
+from whatsapp_tasks.pipeline import Pipeline
+from whatsapp_tasks.store import Store
+from whatsapp_tasks.telegram import TelegramClient
+from whatsapp_tasks.ticktick import TickTickClient
 
 
 def main():
-    parser = argparse.ArgumentParser(description="WhatsApp to task pipeline")
+    parser = argparse.ArgumentParser(description="Turn WhatsApp messages into tasks")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("run", help="ingest WhatsApp messages once (schedule with cron)")
+    sub.add_parser("run", help="process new WhatsApp messages once")
     sub.add_parser("bot", help="listen for Telegram commands")
-    sub.add_parser("list", help="print all tasks from the database")
+    sub.add_parser("list", help="print all tasks")
+    sub.add_parser("telegram-chat-id", help="print the ID of the chat that messaged your bot")
+    sub.add_parser("ticktick-auth", help="get a TickTick access token and save it in .env")
+    sub.add_parser("ticktick-lists", help="print your TickTick lists and their IDs")
     args = parser.parse_args()
 
-    load_env()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
-    store, pipeline, telegram, handler = build(load_settings())
+    settings = load_settings()
+    telegram = TelegramClient(settings.telegram_token, settings.telegram_chat_id)
 
-    if args.cmd == "run":
-        print(json.dumps(pipeline.run_once(), indent=2))
-    elif args.cmd == "bot":
-        run_bot(telegram, handler)
-    elif args.cmd == "list":
+    if args.cmd == "telegram-chat-id":
+        chats = {u["message"]["chat"]["id"] for u in telegram.get_updates(poll_seconds=0) if "message" in u}
+        print("\n".join(map(str, chats)) or "No messages yet. Send your bot a message and retry.")
+        return
+    if args.cmd == "ticktick-auth":
+        ticktick_auth.authorize(settings.ticktick_client_id, settings.ticktick_client_secret)
+        return
+    if args.cmd == "ticktick-lists":
+        ticktick_auth.print_lists(settings.ticktick_token)
+        return
+
+    store = Store(settings.db_path)
+    if args.cmd == "list":
         for t in store.list_all():
             print(f"#{t['id']} [{t['status']}] ({t['route']}; TickTick: {t['ticktick_sync_state']}) {t['title']}")
+        return
+
+    ticktick = TickTickClient(settings.ticktick_token, settings.ticktick_project_id)
+    if args.cmd == "bot":
+        run_bot(telegram, CommandHandler(store, ticktick, settings.telegram_chat_id))
+        return
+
+    pipeline = Pipeline(
+        store=store,
+        beeper=BeeperClient(settings.beeper_base_url, settings.beeper_token),
+        task_filter=JevFilter(settings.typesafe_api_key, settings.jev_model, settings.jev_threshold),
+        drafter=ClaudeDrafter.create(settings.anthropic_api_key, settings.claude_model),
+        ticktick=ticktick,
+        telegram=telegram,
+    )
+    print(json.dumps(pipeline.run_once(), indent=2))
 
 
 if __name__ == "__main__":

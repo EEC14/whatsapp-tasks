@@ -2,14 +2,16 @@ import json
 import unittest
 from types import SimpleNamespace
 
-from claude_agent import ClaudeWorker
-from models import Message
-from pipeline import Pipeline
-from store import Store
-from verifier import load_verifier
+from whatsapp_tasks.claude import ClaudeDrafter
+from whatsapp_tasks.beeper import Message
+from whatsapp_tasks.pipeline import Pipeline
+from whatsapp_tasks.store import Store
 
 MSG = Message(id="m1", chat_id="wa-1", sender="Anna", text="Can you confirm you got my note?",
               timestamp="2026-12-01T10:00:00", network="whatsapp")
+
+
+ALWAYS_TASK = SimpleNamespace(task_from=lambda msg: (msg.text, msg.text))
 
 
 class FakeClient:
@@ -29,12 +31,12 @@ class FakeClient:
 def run_pipeline(client):
     store, sent = Store(":memory:"), []
     Pipeline(store, SimpleNamespace(fetch_messages=lambda since=None, limit=20: [MSG]),
-             load_verifier("verifier:DraftOnlyAdapter"), ClaudeWorker(client),
+             ALWAYS_TASK, ClaudeDrafter(client, "claude-haiku-5-5"),
              SimpleNamespace(enabled=False), SimpleNamespace(send=sent.append)).run_once()
     return store.get_task(1), sent
 
 
-class ClaudeWorkerTests(unittest.TestCase):
+class ClaudeDrafterTests(unittest.TestCase):
     def test_single_haiku_call_and_draft_for_approval(self):
         client = FakeClient()
         task, sent = run_pipeline(client)
@@ -49,11 +51,14 @@ class ClaudeWorkerTests(unittest.TestCase):
         self.assertEqual((task["status"], task["route"]), ("open", "human"))
         self.assertIn("1 new task(s) for you", sent[0])
 
+    def test_no_key_means_no_drafter(self):
+        self.assertIsNone(ClaudeDrafter.create("", "claude-haiku-5-5"))
+
     def test_refusal_and_truncation_go_to_human(self):
         for reason in ("refusal", "max_tokens"):
             task, _ = run_pipeline(FakeClient(stop_reason=reason))
             self.assertEqual(task["status"], "open")
-            self.assertIn("worker failed", task["verdict_reason"])
+            self.assertIn("draft failed", task["verdict_reason"])
 
 
 if __name__ == "__main__":

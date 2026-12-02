@@ -1,8 +1,14 @@
+import tempfile
 import unittest
-from datetime import datetime, timezone
+from pathlib import Path
 
-from beeper import BeeperClient
-from ticktick import BASE_URL, TickTickClient
+import requests
+
+from whatsapp_tasks.beeper import BeeperClient
+from whatsapp_tasks.config import save_env
+from whatsapp_tasks.telegram import TelegramClient
+from whatsapp_tasks.ticktick import BASE_URL, TickTickClient
+from whatsapp_tasks.ticktick_auth import code_from
 
 
 class Response:
@@ -13,7 +19,6 @@ class Response:
 
     def raise_for_status(self):
         if self.status_code >= 400:
-            import requests
             raise requests.HTTPError(str(self.status_code), response=self)
 
     def json(self):
@@ -107,6 +112,45 @@ class TickTickClientTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             client.complete_task("id")
         self.assertEqual(session.post_calls, [])
+
+
+class FailingSession:
+    def __init__(self, status):
+        self.status = status
+
+    def post(self, url, **kwargs):
+        if self.status is None:
+            raise requests.ConnectionError(f"could not reach {url}")
+        resp = requests.Response()
+        resp.status_code, resp.url = self.status, url
+        return resp
+
+
+class TelegramErrorTests(unittest.TestCase):
+    def test_errors_never_contain_the_token(self):
+        for status, expected in ((None, "ConnectionError"), (401, "401")):
+            with self.assertRaises(RuntimeError) as caught:
+                TelegramClient("SECRET", "1", session=FailingSession(status)).send("hi")
+            self.assertNotIn("SECRET", str(caught.exception))
+            self.assertIn(expected, str(caught.exception))
+            self.assertTrue(caught.exception.__suppress_context__)
+
+
+class TickTickAuthTests(unittest.TestCase):
+    def test_code_requires_matching_state(self):
+        self.assertEqual(code_from("http://localhost:8080/?code=abc&state=s\n", "s"), "abc")
+        for bad in ("http://localhost:8080/?code=abc&state=other", "http://localhost:8080/?state=s", "abc"):
+            with self.assertRaises(SystemExit):
+                code_from(bad, "s")
+
+    def test_save_env_replaces_only_its_own_line(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / ".env"
+            path.write_text("# note\nA=1\nTOKEN=old\nB=2\n")
+            save_env("TOKEN", "new", path)
+            save_env("C", "3", path)
+            self.assertEqual(path.read_text(), "# note\nA=1\nTOKEN=new\nB=2\nC=3\n")
+
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
-from models import Message
+from .beeper import Message
 
 TASK_STATUSES = {"new", "open", "draft_ready", "done"}
 TASK_ROUTES = {None, "agent", "human"}
@@ -54,110 +54,21 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _table_sql(conn, name):
-    row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()
-    return row[0] if row else ""
-
-
 class Store:
-    def __init__(self, path: str = "tasks.db"):
+    def __init__(self, path: str):
         self.conn = sqlite3.connect(path, timeout=30)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.execute("PRAGMA busy_timeout = 30000")
         self.conn.executescript(SCHEMA)
-        self._migrate_messages()
-        self._migrate_tasks()
 
-    def _migrate_messages(self):
-        columns = {r[1] for r in self.conn.execute("PRAGMA table_info(messages)")}
-        if "processed_at" not in columns:
-            self.conn.execute("ALTER TABLE messages ADD COLUMN processed_at TEXT")
-            self.conn.commit()
-
-    def _migrate_tasks(self):
-        columns = {r[1] for r in self.conn.execute("PRAGMA table_info(tasks)")}
-        sql = _table_sql(self.conn, "tasks")
-        required = {"ticktick_sync_state"}
-        if required.issubset(columns) and "CHECK (status IN" in sql and "CHECK ((status" in sql:
-            return
-
-        self.conn.execute("PRAGMA foreign_keys = OFF")
-        try:
-            self.conn.execute("BEGIN IMMEDIATE")
-            self.conn.execute("DROP TABLE IF EXISTS tasks_migrating")
-            self.conn.execute("""
-                CREATE TABLE tasks_migrating (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    source_message_id TEXT NOT NULL REFERENCES messages(id),
-                    title TEXT NOT NULL,
-                    details TEXT,
-                    route TEXT CHECK (route IS NULL OR route IN ('agent', 'human')),
-                    status TEXT NOT NULL DEFAULT 'new' CHECK (status IN ('new', 'open', 'draft_ready', 'done')),
-                    draft TEXT,
-                    verdict_reason TEXT,
-                    ticktick_id TEXT,
-                    ticktick_sync_state TEXT NOT NULL DEFAULT 'pending'
-                        CHECK (ticktick_sync_state IN ('pending', 'syncing', 'synced', 'unknown', 'failed', 'not_configured')),
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    UNIQUE (source_message_id, title),
-                    CHECK ((status = 'new' AND route IS NULL) OR (status <> 'new' AND route IS NOT NULL))
-                )
-            """)
-            rows = self.conn.execute("SELECT * FROM tasks ORDER BY id").fetchall()
-            for row in rows:
-                old = dict(row)
-                original_status = old.get("status")
-                status = original_status
-                notes = []
-                if status not in TASK_STATUSES:
-                    notes.append(f"Migrated undeclared task status {status!r} to open")
-                    status = "open"
-                route = old.get("route")
-                if status == "new":
-                    if route is not None:
-                        notes.append(f"Cleared invalid route {route!r} from new task")
-                    route = None
-                elif route not in {"agent", "human"}:
-                    notes.append(f"Migrated undeclared route {route!r} to human")
-                    route = "human"
-                state = old.get("ticktick_sync_state")
-                if state not in TICKTICK_STATES:
-                    # Do not recreate possible remote tasks during upgrade; reconcile manually.
-                    state = "synced" if old.get("ticktick_id") else "unknown"
-                    notes.append(f"TickTick sync outcome migrated to {state}; reconcile if needed")
-                reason = old.get("verdict_reason")
-                if notes:
-                    reason = " | ".join(filter(None, [reason, *notes]))
-                self.conn.execute("""
-                    INSERT INTO tasks_migrating
-                    (id, source_message_id, title, details, route, status, draft, verdict_reason,
-                     ticktick_id, ticktick_sync_state, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, (
-                    old["id"], old["source_message_id"], old["title"], old.get("details"), route,
-                    status, old.get("draft"), reason, old.get("ticktick_id"),
-                    state, old.get("created_at") or _now(), old.get("updated_at") or _now(),
-                ))
-            self.conn.execute("DROP TABLE tasks")
-            self.conn.execute("ALTER TABLE tasks_migrating RENAME TO tasks")
-            self.conn.commit()
-        except Exception:
-            self.conn.rollback()
-            raise
-        finally:
-            self.conn.execute("PRAGMA foreign_keys = ON")
-
-    def save_message(self, msg: Message) -> bool:
-        """Persist a message; return True only on first insert."""
-        cur = self.conn.execute(
+    def save_message(self, msg: Message) -> None:
+        self.conn.execute(
             "INSERT OR IGNORE INTO messages (id, chat_id, sender, text, timestamp, network, created_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
             (msg.id, msg.chat_id, msg.sender, msg.text, msg.timestamp, msg.network, _now()),
         )
         self.conn.commit()
-        return cur.rowcount == 1
 
     def recent_messages(self, msg: Message, limit=6, hours=6):
         """Earlier incoming messages from the same chat, oldest first, as (sender, text)."""

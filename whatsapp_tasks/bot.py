@@ -1,4 +1,5 @@
 import logging
+import time
 
 log = logging.getLogger("bot")
 
@@ -114,3 +115,33 @@ class CommandHandler:
             except Exception:
                 pass
             return " (TickTick could not be updated.)"
+
+
+def run_bot(telegram, handler):
+    saved_offset = handler.store.get_metadata("telegram_update_offset")
+    offset = int(saved_offset) if saved_offset is not None else None
+    while True:
+        try:
+            updates = telegram.get_updates(offset)
+        except Exception as exc:
+            log.warning("getUpdates failed: %s", exc)
+            time.sleep(5)
+            continue
+        for update in updates:
+            next_offset = update["update_id"] + 1
+            try:
+                msg = update.get("message") or {}
+                text = msg.get("text")
+                if text:
+                    reply = handler.handle(msg.get("chat", {}).get("id"), text)
+                    if reply:
+                        try:
+                            telegram.send(reply)
+                        except Exception as exc:
+                            log.warning("Telegram reply failed: %s", exc)
+                # Persist even non-text updates, otherwise getUpdates will replay them forever.
+                handler.store.set_metadata("telegram_update_offset", str(next_offset))
+                offset = next_offset
+            except Exception:
+                log.exception("Failed to process Telegram update %s; will retry", update.get("update_id"))
+                break

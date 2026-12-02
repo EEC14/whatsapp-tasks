@@ -8,7 +8,6 @@
 *.db-*
 *.sqlite*
 *.log
-.demo_ticktick_list
 
 # Local files
 __pycache__/

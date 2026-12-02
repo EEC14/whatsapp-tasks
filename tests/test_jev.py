@@ -3,10 +3,10 @@ from types import SimpleNamespace
 
 import requests
 
-from jev import JevExtractor
-from models import Message
-from pipeline import Pipeline
-from store import Store
+from whatsapp_tasks.jev import JevFilter
+from whatsapp_tasks.beeper import Message
+from whatsapp_tasks.pipeline import Pipeline
+from whatsapp_tasks.store import Store
 
 MSG = Message("m1", "c", "Anna", "Mi mandi la <b>fattura</b>?<br>Grazie &amp; ciao", "t", "whatsapp",
               chat_type="single")
@@ -27,15 +27,19 @@ class FakeSession:
         return resp
 
 
+def jev(key="key", session=None):
+    return JevFilter(key, "jev-latest", 0.5, session=session)
+
+
 def run(**kwargs):
-    return JevExtractor("key", session=FakeSession(**kwargs))(MSG)
+    return jev(session=FakeSession(**kwargs)).task_from(MSG)
 
 
 class JevTests(unittest.TestCase):
     def test_request_and_clean_task_without_english_keyword(self):
         session = FakeSession()
-        task, = JevExtractor("key", session=session)(MSG)
-        self.assertEqual(task.title, "Mi mandi la fattura? Grazie & ciao")
+        title, _ = jev(session=session).task_from(MSG)
+        self.assertEqual(title, "Mi mandi la fattura? Grazie & ciao")
         url, kwargs = session.calls[0]
         self.assertEqual(url, "https://api.typesafe.ai/v1/systemone")
         self.assertEqual(kwargs["headers"]["Authorization"], "Bearer key")
@@ -45,7 +49,7 @@ class JevTests(unittest.TestCase):
 
     def test_each_condition_can_reject(self):
         for bad in ({"asks": 0.2}, {"later": 0.2}, {"alone": 0.2}, {"mass": 0.9}):
-            self.assertEqual(run(**bad), [])
+            self.assertIsNone(run(**bad))
 
     def test_chat_context_reaches_jev_and_task_details(self):
         def at(i, chat, text, hour):
@@ -55,12 +59,8 @@ class JevTests(unittest.TestCase):
                     at("c", "other", "other chat", "09"), at("e", "c1", "later", "11")):
             store.save_message(old)
         msg = at("d", "c1", "or make it shorter?", "10")
-        worker = SimpleNamespace(draft=lambda title, details: None)
-        verifier = SimpleNamespace(assess_feasibility=lambda t, d: SimpleNamespace(
-            can_agent=False, confidence=0, reason=""))
-        Pipeline(store, SimpleNamespace(fetch_messages=lambda since=None, limit=20: [msg]), verifier, worker,
-                 SimpleNamespace(enabled=False), SimpleNamespace(send=sent.append),
-                 extractor=JevExtractor("key", session=session)).run_once()
+        Pipeline(store, SimpleNamespace(fetch_messages=lambda since=None, limit=20: [msg]), jev(session=session), None,
+                 SimpleNamespace(enabled=False), SimpleNamespace(send=sent.append)).run_once()
         self.assertEqual(session.calls[0][1]["json"]["state"]["earlier_messages"],
                          [{"sender": "Anna", "text": "cut the introduction"}])
         task = store.get_task(1)
@@ -73,14 +73,14 @@ class JevTests(unittest.TestCase):
                 run(asks=value)
 
     def test_outage_or_missing_key_keeps_message_for_retry(self):
-        for ex in (JevExtractor("key", session=FakeSession(status=503)), JevExtractor("")):
+        for ex in (jev(session=FakeSession(status=503)), jev("")):
             store = Store(":memory:")
-            pipe = Pipeline(store, SimpleNamespace(fetch_messages=lambda since=None, limit=20: [MSG]), None, None,
-                            SimpleNamespace(enabled=False), SimpleNamespace(send=None), extractor=ex)
+            pipe = Pipeline(store, SimpleNamespace(fetch_messages=lambda since=None, limit=20: [MSG]), ex, None,
+                            SimpleNamespace(enabled=False), SimpleNamespace(send=None))
             pipe.run_once()
             self.assertFalse(store.message_processed(MSG.id))
             self.assertIsNone(store.get_metadata("beeper_last_sync"))
-            pipe.extractor = lambda msg: []
+            pipe.task_filter = SimpleNamespace(task_from=lambda msg: None)
             pipe.run_once()
             self.assertTrue(store.message_processed(MSG.id))
             self.assertIsNotNone(store.get_metadata("beeper_last_sync"))

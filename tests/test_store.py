@@ -1,10 +1,8 @@
-import os
 import sqlite3
-import tempfile
 import unittest
 
-from models import Message
-from store import Store
+from whatsapp_tasks.beeper import Message
+from whatsapp_tasks.store import TASK_STATUSES, TRANSITIONS, Store
 
 
 class StoreStateTests(unittest.TestCase):
@@ -62,28 +60,9 @@ class StoreStateTests(unittest.TestCase):
         self.store.mark_message_processed("m1")
         self.assertTrue(self.store.message_processed("m1"))
 
-    def test_legacy_invalid_state_is_migrated(self):
-        with tempfile.TemporaryDirectory() as d:
-            path = os.path.join(d, "old.db")
-            conn = sqlite3.connect(path)
-            conn.executescript("""
-                CREATE TABLE messages (id TEXT PRIMARY KEY, chat_id TEXT, sender TEXT, text TEXT,
-                    timestamp TEXT, network TEXT, created_at TEXT);
-                INSERT INTO messages VALUES ('old-m', 'c', 'A', 'x', '2026-01-01', 'WhatsApp', '2026-01-01');
-                CREATE TABLE tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, source_message_id TEXT,
-                    title TEXT, details TEXT, route TEXT, status TEXT, draft TEXT, verdict_reason TEXT,
-                    ticktick_id TEXT, created_at TEXT, updated_at TEXT, UNIQUE(source_message_id,title));
-                INSERT INTO tasks VALUES (1, 'old-m', 'old task', 'x', 'weird-route', 'undeclared', NULL,
-                    NULL, NULL, '2026-01-01', '2026-01-01');
-            """)
-            conn.commit(); conn.close()
-            migrated = Store(path)
-            task = migrated.get_task(1)
-            self.assertEqual((task["route"], task["status"], task["ticktick_sync_state"]),
-                             ("human", "open", "unknown"))
-            self.assertIn("undeclared task status", task["verdict_reason"])
-            self.assertEqual(migrated.conn.execute("PRAGMA foreign_key_check").fetchall(), [])
-            migrated.close()
+    def test_transitions_use_declared_states(self):
+        self.assertEqual(set(TRANSITIONS), TASK_STATUSES)
+        self.assertTrue(all(targets <= TASK_STATUSES for targets in TRANSITIONS.values()))
 
 
 if __name__ == "__main__":

@@ -1,38 +1,23 @@
 import logging
-import math
 from dataclasses import replace
 from datetime import datetime, timezone
-
-from extractor import extract_tasks
 
 log = logging.getLogger("pipeline")
 
 
-def _confidence_ok(value, threshold):
-    return isinstance(value, (int, float)) and math.isfinite(value) and threshold <= value <= 1.0
-
-
-def extract_from_message(msg):
-    return extract_tasks(msg.text)
-
-
 class Pipeline:
-    def __init__(self, store, beeper, verifier, worker, ticktick, telegram, threshold=0.8, extractor=None):
-        if not isinstance(threshold, (int, float)) or not math.isfinite(threshold) or not 0 <= threshold <= 1:
-            raise ValueError("agent confidence threshold must be a finite number in [0, 1]")
+    def __init__(self, store, beeper, task_filter, drafter, ticktick, telegram):
         self.store = store
         self.beeper = beeper
-        self.verifier = verifier
-        self.worker = worker
+        self.task_filter = task_filter
+        self.drafter = drafter  # None = no drafts
         self.ticktick = ticktick
         self.telegram = telegram
-        self.threshold = threshold
-        self.extractor = extractor or extract_from_message
 
     def run_once(self):
         summary = {"messages": 0, "tasks": 0, "agent_drafts": 0, "open_for_you": 0}
         scan_started = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
-        messages = self.beeper.fetch_messages(since=self.store.get_metadata("beeper_last_sync"), limit=20)
+        messages = self.beeper.fetch_messages(since=self.store.get_metadata("beeper_last_sync"))
         new_open = []
         complete = True
         for msg in messages:
@@ -40,26 +25,26 @@ class Pipeline:
             if self.store.message_processed(msg.id):
                 continue
             try:
-                candidates = self.extractor(replace(msg, context=self.store.recent_messages(msg)))
+                found = self.task_filter.task_from(replace(msg, context=self.store.recent_messages(msg)))
             except Exception as exc:
                 # Likely an outage: keep the checkpoint so the next run refetches what is left.
-                log.error("Task extraction failed; remaining messages retry next run: %s", exc)
+                log.error("Task check failed; remaining messages retry next run: %s", exc)
                 complete = False
                 break
             summary["messages"] += 1
-            for cand in candidates:
-                task_id, created = self.store.add_or_get_task(msg.id, cand.title, cand.details)
+            if found:
+                title, details = found
+                task_id, created = self.store.add_or_get_task(msg.id, title, details)
                 if created:
                     summary["tasks"] += 1
-                task = self.store.get_task(task_id)
-                if task["status"] == "new":
-                    outcome = self.process_task(task_id, cand.title, cand.details)
-                    key = "agent_drafts" if outcome == "draft_ready" else "open_for_you"
-                    summary[key] += 1
-                    if outcome == "open":
-                        new_open.append((task_id, cand.title))
+                if self.store.get_task(task_id)["status"] == "new":
+                    if self._process_task(task_id, title, details) == "draft_ready":
+                        summary["agent_drafts"] += 1
+                    else:
+                        summary["open_for_you"] += 1
+                        new_open.append((task_id, title))
                 self._sync_ticktick_if_pending(task_id)
-            # Set only after all candidates for the message are persisted/routed.
+            # Set only after the task is persisted and routed.
             self.store.mark_message_processed(msg.id)
 
         # A process killed during a remote create leaves an ambiguous outcome.
@@ -75,43 +60,31 @@ class Pipeline:
         self._notify_open(new_open)
         return summary
 
-    def process_task(self, task_id, title, details):
-        draft, reason = self._try_agent(title, details)
-        if draft is not None:
-            self.store.update_task(task_id, route="agent", status="draft_ready",
-                                   draft=draft, verdict_reason=reason)
-            self._notify_draft(task_id, title, draft)
-            return "draft_ready"
-        self.store.update_task(task_id, route="human", status="open", verdict_reason=reason)
-        return "open"
+    def _process_task(self, task_id, title, details):
+        draft, reason = self._try_draft(title, details)
+        if draft is None:
+            self.store.update_task(task_id, route="human", status="open", verdict_reason=reason)
+            return "open"
+        self.store.update_task(task_id, route="agent", status="draft_ready", draft=draft, verdict_reason=reason)
+        self._notify_draft(task_id, title, draft)
+        return "draft_ready"
 
-    def _try_agent(self, title, details):
-        """Returns a verified draft or routes conservatively to the human."""
+    def _try_draft(self, title, details):
+        if self.drafter is None:
+            return None, "drafts are off"
         try:
-            feas = self.verifier.assess_feasibility(title, details)
+            draft = self.drafter.draft(title, details)
         except Exception as exc:
-            return None, f"feasibility check failed: {exc}"
-        if feas.can_agent is not True or not _confidence_ok(feas.confidence, self.threshold):
-            return None, f"not agent-doable or confidence invalid/low: {feas.reason}"
-        try:
-            draft = self.worker.draft(title, details)
-        except Exception as exc:
-            return None, f"worker failed: {exc}"
-        if not isinstance(draft, str) or not draft.strip():
-            return None, "worker produced no output"
-        try:
-            check = self.verifier.check_correctness(title, draft, details)
-        except Exception as exc:
-            return None, f"correctness check failed: {exc}"
-        if check.correct is not True or not _confidence_ok(check.confidence, self.threshold):
-            return None, f"draft rejected or confidence invalid/low: {check.reason}"
-        return draft.strip(), check.reason
+            return None, f"draft failed: {exc}"
+        if not draft or not draft.strip():
+            return None, "text alone cannot complete this"
+        return draft.strip(), "awaiting your review"
 
     def _sync_ticktick_if_pending(self, task_id):
         task = self.store.get_task(task_id)
         if not task or task["ticktick_sync_state"] not in {"pending", "not_configured"}:
             return
-        if not getattr(self.ticktick, "enabled", True):
+        if not self.ticktick.enabled:
             self.store.mark_ticktick_not_configured(task_id)
             return
 

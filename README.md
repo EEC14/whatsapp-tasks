@@ -45,8 +45,6 @@ python3 main.py run
 
 The first run reads the last 24 hours of messages.
 
-To try it without connecting WhatsApp, use the [demo](#demo). It needs only the TypeSafe and Anthropic keys.
-
 ## Get your tokens
 
 | Service | Variables | Needed for | Where |
@@ -73,7 +71,7 @@ Beeper Desktop must be open whenever the app runs. Docs: [Beeper authentication]
 1. Sign in to the [TypeSafe console](https://console.typesafe.ai/keys) and create a key.
 2. Put it in `TYPESAFE_API_KEY`.
 
-Docs: [TypeSafe quick start](https://docs.typesafe.ai/introduction/quickstart). Without Jev, set `EXTRACTOR_ADAPTER=` (empty) to use basic English keyword matching instead.
+Docs: [TypeSafe quick start](https://docs.typesafe.ai/introduction/quickstart).
 
 ### 3. Anthropic (Claude)
 
@@ -81,7 +79,7 @@ Docs: [TypeSafe quick start](https://docs.typesafe.ai/introduction/quickstart). 
 2. If asked for a scope, choose a single workspace.
 3. Copy the key, which is shown only once, into `ANTHROPIC_API_KEY`.
 
-Docs: [Get your Claude API key](https://platform.claude.com/docs/en/get-api-key). Without Claude, leave `WORKER_ADAPTER` and `VERIFIER_ADAPTER` empty; every task then goes to you.
+Docs: [Get your Claude API key](https://platform.claude.com/docs/en/get-api-key). Leave `ANTHROPIC_API_KEY` empty to turn drafts off; every task then goes to you.
 
 ### 4. Telegram
 
@@ -91,10 +89,10 @@ Docs: [Get your Claude API key](https://platform.claude.com/docs/en/get-api-key)
 4. Print your chat ID and put it in `TELEGRAM_CHAT_ID`:
 
 ```bash
-python3 -c "import config; from telegram import TelegramClient; config.load_env(); s = config.load_settings(); print({u['message']['chat']['id'] for u in TelegramClient(s.telegram_token, '').get_updates(poll_seconds=0) if 'message' in u})"
+python3 main.py telegram-chat-id
 ```
 
-If it prints `set()`, send the bot another message and retry. Do this before starting `main.py bot`, which consumes the updates. Only this chat can use the bot. Use your private chat, not a group: everyone in a group could see and control your tasks.
+Do this before starting `main.py bot`, which consumes the updates. Only this chat can use the bot. Use your private chat, not a group: everyone in a group could see and control your tasks.
 
 ### 5. TickTick (optional)
 
@@ -106,12 +104,12 @@ TickTick uses OAuth, so you create an app and authorize it once.
 4. Run the helper. It opens the authorization page, then asks for the address your browser lands on. That page failing to load is expected.
 
 ```bash
-python3 ticktick_auth.py
+python3 main.py ticktick-auth
 ```
 
-5. The helper saves `TICKTICK_ACCESS_TOKEN` in `.env` and lists your TickTick lists with their IDs. Put the ID you want in `TICKTICK_PROJECT_ID`. If you have no list yet, create one in TickTick and run `python3 ticktick_auth.py --lists`.
+5. The helper saves `TICKTICK_ACCESS_TOKEN` in `.env` and lists your TickTick lists with their IDs. Put the ID you want in `TICKTICK_PROJECT_ID`. If you have no list yet, create one in TickTick and run `python3 main.py ticktick-lists`.
 
-Access tokens expire. If syncing starts failing with 401, run the helper again.
+Access tokens expire. If syncing starts failing with 401, run `ticktick-auth` again.
 
 ## Run it
 
@@ -158,22 +156,6 @@ launchctl bootout gui/$(id -u)/com.whatsapp-tasks.bot
 
 On other systems, run `main.py run` from cron and `main.py bot` under systemd or tmux. Beeper Desktop must be on the same machine.
 
-## Demo
-
-Runs 12 made-up messages through the real Jev and Claude APIs. It never reads Beeper or `tasks.db`.
-
-```bash
-python3 demo.py --no-ticktick
-```
-
-| Option | Effect |
-| --- | --- |
-| `--no-ticktick` | Skip TickTick. Otherwise tasks go to a separate "WhatsApp Demo" list, where each run completes the tasks left open |
-| `--telegram` | Send the notifications to your bot, marked `[DEMO]` |
-| `--shell` | Try `/tasks`, `/approve` and so on in the terminal afterwards |
-
-Use the demo commands in that terminal shell. The Telegram bot only knows your real tasks.
-
 ## Settings
 
 | Variable | Default | Meaning |
@@ -181,7 +163,6 @@ Use the demo commands in that terminal shell. The Telegram bot only knows your r
 | `JEV_TASK_THRESHOLD` | `0.5` | Raise it for fewer tasks |
 | `JEV_MODEL` | `jev-latest` | Jev model |
 | `CLAUDE_MODEL` | `claude-haiku-5-5` | Draft model |
-| `AGENT_CONFIDENCE_THRESHOLD` | `0.8` | Only matters with a custom verifier |
 | `DB_PATH` | `tasks.db` | SQLite file |
 | `BEEPER_BASE_URL` | `http://localhost:23373` | Beeper Desktop API address |
 
@@ -190,7 +171,7 @@ Use the demo commands in that terminal shell. The Telegram bot only knows your r
 - **Retries:** runs resume from a checkpoint with a 10-minute overlap, and message IDs prevent duplicates. If Jev is unavailable, messages wait for the next run. If Claude fails, the task goes to you.
 - **Task status:** `new`, `open`, `draft_ready`, `done` (final).
 - **TickTick state:** `pending`, `syncing`, `synced`, `unknown`, `failed`, `not_configured`. An interrupted sync becomes `unknown` and is not retried, to avoid duplicates.
-- **State model:** SQLite constraints enforce these states. `formal/TaskState.lean` describes them in Lean (not compiler-checked).
+- **State rules:** SQLite constraints reject any other value.
 
 ## Limitations
 
@@ -199,6 +180,25 @@ Use the demo commands in that terminal shell. The Telegram bot only knows your r
 - A message first seen as a "Decrypting message…" placeholder may be missed.
 - Jev can accept plain questions or miss requests.
 - Drafts are not checked by a second model. Review them.
+
+## Project layout
+
+```
+main.py               commands
+whatsapp_tasks/
+  config.py           settings from .env
+  beeper.py           reads WhatsApp messages
+  jev.py              decides what is a task
+  claude.py           writes drafts
+  pipeline.py         ties the steps together
+  store.py            SQLite storage and task states
+  telegram.py         Telegram API client
+  bot.py              Telegram commands
+  ticktick.py         TickTick API client
+  ticktick_auth.py    TickTick sign-in
+launchd/              macOS background jobs
+tests/
+```
 
 ## Tests
 

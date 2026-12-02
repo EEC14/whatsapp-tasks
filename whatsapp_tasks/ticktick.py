@@ -6,14 +6,10 @@ BASE_URL = "https://api.ticktick.com/open/v1"
 class TickTickClient:
     def __init__(self, token, project_id, session=None, timeout=15):
         self.project_id = project_id
-        self.token = token
+        self.enabled = bool(token and project_id)
         self.headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
         self.session = session or requests.Session()
         self.timeout = timeout
-
-    @property
-    def enabled(self):
-        return bool(self.token and self.project_id)
 
     def create_task(self, title, content):
         if not self.enabled:
@@ -24,7 +20,7 @@ class TickTickClient:
         # TickTick documents 201 with an empty body as well as a task-object response.
         try:
             data = resp.json()
-        except (ValueError, requests.exceptions.JSONDecodeError):
+        except ValueError:
             return None
         return data.get("id") if isinstance(data, dict) else None
 

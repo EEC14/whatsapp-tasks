@@ -1,11 +1,23 @@
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 import requests
 
-from models import Message
-
 DEFAULT_LIMIT = 20  # Beeper's documented maximum per page.
 INITIAL_LOOKBACK_HOURS = 24
+
+
+@dataclass(frozen=True)
+class Message:
+    id: str
+    chat_id: str
+    sender: str
+    text: str
+    timestamp: str
+    network: str
+    from_me: bool = False
+    context: tuple = ()  # earlier messages in the chat, oldest first, as (sender, text)
+    chat_type: str = ""  # "single" or "group" when Beeper reports it
 
 
 def parse_message(raw: dict, network: str = "", chat_type: str = ""):
@@ -31,10 +43,10 @@ def parse_message(raw: dict, network: str = "", chat_type: str = ""):
 class BeeperClient:
     """Reads paginated incoming WhatsApp text from the local Beeper Desktop API."""
 
-    def __init__(self, base_url, token, messages_path="/v1/messages/search", session=None, timeout=15):
-        self.base_url = base_url.rstrip("/")
-        self.messages_url = self.base_url + messages_path
-        self.accounts_url = self.base_url + "/v1/accounts"
+    def __init__(self, base_url, token, session=None, timeout=15):
+        base_url = base_url.rstrip("/")
+        self.messages_url = base_url + "/v1/messages/search"
+        self.accounts_url = base_url + "/v1/accounts"
         self.headers = {"Authorization": f"Bearer {token}"}
         self.session = session or requests.Session()
         self.timeout = timeout
