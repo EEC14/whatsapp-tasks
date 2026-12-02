@@ -1,0 +1,21 @@
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Private messages and local state
+*.db
+*.db-*
+*.sqlite*
+*.log
+.demo_ticktick_list
+
+# Local files
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.DS_Store
+.claude/
+.vscode/
+.idea/
